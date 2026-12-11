@@ -114,6 +114,19 @@ function tmuxArgs(...args: string[]): string[] {
 	return ["-S", tmuxSocketPath(), ...args];
 }
 
+/**
+ * Resolve the command for new tmux sessions. Prefer `fish --private` (fish >= 4.0) so
+ * send-keys-injected commands stay out of shell history; fall back to tmux's default
+ * shell when fish is missing or too old.
+ */
+async function resolveSessionCommand(pi: ExtensionAPI): Promise<string[]> {
+	const version = await pi.exec("fish", ["--version"], { timeout: 5_000 });
+	if (version.code !== 0) return [];
+	const match = /(\d+)\.(\d+)/.exec(version.stdout);
+	if (!match || Number(match[1]) < 4) return [];
+	return ["fish", "--private"];
+}
+
 function updateTmuxCommands(spec: RunSpec): void {
 	const tmux = tmuxCommandPrefix();
 	spec.attachCommand = `pi --${ATTACH_FLAG} ${shellQuote(spec.attachmentId)}`;
@@ -535,7 +548,17 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					const startedAt = Date.now();
 					const created = await pi.exec(
 						"tmux",
-						tmuxArgs("new-session", "-d", "-s", tmuxSession, "-n", "pi", "-c", cwd),
+						tmuxArgs(
+							"new-session",
+							"-d",
+							"-s",
+							tmuxSession,
+							"-n",
+							"pi",
+							"-c",
+							cwd,
+							...(await resolveSessionCommand(pi)),
+						),
 					);
 					if (created.code !== 0) {
 						throw new Error(`Failed to create tmux session: ${created.stderr.trim() || created.stdout.trim()}`);
