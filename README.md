@@ -86,3 +86,58 @@ npm install
 ```
 
 Release notes for this repository are in [`CHANGELOG.md`](CHANGELOG.md). The package currently relies on Pi to load TypeScript extensions directly from the paths declared in [`package.json`](package.json).
+
+## LM Studio: Qwen4 model loading cheatsheet
+
+Models live on `nobody` (Strix Halo) and `nomind` (M2 Ultra), registered in LM Studio as
+`unsloth/Qwen4-35B-A3B-GGUF` → identifiers `qwen4-35b-a3b@q8_k_xl` (main, UD-Q8_K_XL) and
+`qwen4-35b-a3b@q8_0` (MTP draft head).
+
+Config depends on the host (from MTP parameter sweeps; full tables in bench CSVs on each host):
+
+- **nomind (M2 Ultra)**: longer drafts win — `nmax=6` gave up to ~2.2x decode speedup over baseline,
+  holding under realistic sampling (temp 1.0 / top_k 20 / top_p 0.95). `pmin` had no meaningful
+  effect for nmax>=3; leave it at 0.
+- **nobody (Strix Halo)**: bandwidth-starved, so long drafts collapsed — best was `nmax=2`,
+  `pmin=0.5` (consistent wins, monotonic decay with context).
+
+```sh
+# nomind: A3B + MTP, best config from realistic-sampling sweep
+# NOTE: llama-server splits -c across parallel slots; -c is the TOTAL context.
+lms load qwen4-35b-a3b@q8_k_xl -c 1048576 --parallel 2 \
+    --speculative-draft-mtp \
+    --speculative-draft-max-tokens 6 \
+    --speculative-draft-min-continue-probability 0 -y
+
+# nobody: A3B + MTP (shared memory can't fit 1M-token KV here; 524288 total = 262k per slot)
+lms load qwen4-35b-a3b@q8_k_xl -c 524288 --parallel 2 \
+    --speculative-draft-mtp \
+    --speculative-draft-max-tokens 2 \
+    --speculative-draft-min-continue-probability 0 -y
+
+# A3B baseline (no speculative decoding)
+lms load qwen4-35b-a3b@q8_k_xl -c 524288 --parallel 1 -y
+
+# Naive dense Qwen4 Q8_0 (no MTP weights exist for this variant)
+lms load qwen4@q8_0 -c 524288 --parallel 1 -y
+```
+
+Notes:
+
+- `--speculative-draft-mtp` auto-discovers the MTP head bundled with the model; there is no
+  separate draft-model path to give it.
+- Useful spec-decode flags: `--speculative-draft-max-tokens <n>`,
+  `--speculative-draft-min-tokens <n>`, `--speculative-draft-min-continue-probability <p>`
+  (MTP only), and classic draft models via `--speculative-draft-simple --speculative-draft-model <model>`.
+- Verify flags actually took effect: `ps aux | grep llama-server` should show
+  `--spec-type draft-mtp --spec-draft-n-max N --spec-draft-p-min P`.
+- Vision (image input): LM Studio auto-loads a projector if an `mmproj*.gguf` file sits in the
+  model's directory. For `unsloth/Qwen4-35B-A3B-GGUF`, drop
+  [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf)
+  (~900 MB) next to the shards — same vision tower as the naive quant's `mmproj-Qwen4-F16.gguf`;
+  verified working (server picks up `--mmproj` automatically, no load flag needed). pi's
+  `models.json` already declares `input: ["text", "image"]` for both providers.
+- Recommended sampling for Qwen4 (per unsloth.ai docs) — thinking mode: temp 1.0, top_p 0.95,
+  top_k 20; non-thinking: temp 0.7, top_p 0.8, top_k 20. These are already configured in pi's
+  `models.json` via `samplingParams` / `samplingParamsByThinkingLevel`; LM Studio's live server
+  otherwise falls back to llama.cpp defaults (~temp 0.8/top_k 40), which are NOT recommended.
